@@ -3,7 +3,63 @@ pragma solidity ^0.8.13;
 
 import { Test } from "forge-std/Test.sol";
 import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import { UUPSUpgradeable } from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
+import { OwnableUpgradeable } from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import { Initializable } from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import { Voucher } from "../src/Voucher.sol";
+
+contract LegacyVoucherMock is UUPSUpgradeable, Initializable, OwnableUpgradeable {
+    struct Issuance {
+        string issuanceId;
+        address owner;
+        address erc20Address;
+        string name;
+        uint256 totalCodeCount;
+        uint256 claimAmountPerCode;
+        uint256 claimFrequency;
+        uint256 totalIssuedAmount;
+        uint256 startTime;
+        uint256 endTime;
+        bytes32 merkleRoot;
+    }
+
+    mapping(string => Issuance) public issuances;
+    mapping(string => mapping(address => uint256)) public claimCountPerUser;
+    mapping(string => mapping(string => bool)) public isCodeUsed;
+    mapping(string => uint256) public claimedAmount;
+    mapping(address => string[]) public issuanceIdsByErc20Address;
+
+    function initialize() external initializer {
+        __Ownable_init(msg.sender);
+    }
+
+    function seedIssuance(
+        string calldata issuanceId,
+        address token,
+        uint256 totalAmount,
+        uint256 claimAmount,
+        uint256 endTime,
+        bytes32 merkleRoot
+    ) external onlyOwner {
+        issuances[issuanceId] = Issuance(
+            issuanceId,
+            address(0),
+            token,
+            issuanceId,
+            1,
+            claimAmount,
+            10,
+            totalAmount,
+            block.timestamp - 1,
+            endTime,
+            merkleRoot
+        );
+        issuanceIdsByErc20Address[token].push(issuanceId);
+    }
+
+    function _authorizeUpgrade(address) internal override onlyOwner { }
+}
 
 contract PermitTokenMock is ERC20 {
     bool public permitReverts;
@@ -145,6 +201,57 @@ contract VoucherTest is Test {
         assertEq(voucher.remainingReserve("issuance"), 0);
         assertEq(voucher.reservedByToken(address(token)), 0);
         assertEq(token.balanceOf(issuer), 1000 ether);
+    }
+
+    function testUpgradeMigratesLegacyIssuanceForClaimAndWithdrawal() public {
+        LegacyVoucherMock legacyImplementation = new LegacyVoucherMock();
+        ERC1967Proxy proxy = new ERC1967Proxy(
+            address(legacyImplementation),
+            abi.encodeCall(LegacyVoucherMock.initialize, ())
+        );
+        LegacyVoucherMock legacy = LegacyVoucherMock(address(proxy));
+        uint256 endTime = block.timestamp + 1 days;
+        legacy.seedIssuance(
+            "legacy",
+            address(token),
+            20 ether,
+            10 ether,
+            endTime,
+            keccak256(abi.encodePacked("legacy-code"))
+        );
+        token.mint(address(proxy), 20 ether);
+
+        Voucher newImplementation = new Voucher();
+        string[] memory ids = new string[](1);
+        ids[0] = "legacy";
+        uint256[] memory reserves = new uint256[](1);
+        reserves[0] = 20 ether;
+        address[] memory owners = new address[](1);
+        owners[0] = issuer;
+        legacy.upgradeToAndCall(
+            address(newImplementation),
+            abi.encodeCall(Voucher.initializeV2, (ids, reserves, owners))
+        );
+
+        Voucher upgraded = Voucher(address(proxy));
+        bytes32 salt = _salt();
+        bytes32 commitment = upgraded.getClaimCommitment(
+            "legacy",
+            "legacy-code",
+            claimant,
+            salt
+        );
+        vm.prank(claimant);
+        upgraded.commitClaim("legacy", commitment);
+        vm.roll(upgraded.claimCommitmentBlocks("legacy", claimant) + 1);
+        vm.prank(claimant);
+        upgraded.claim("legacy", "legacy-code", new bytes32[](0), salt);
+        assertEq(token.balanceOf(claimant), 10 ether);
+
+        vm.warp(endTime);
+        vm.prank(issuer);
+        upgraded.withdrawRemainingReserve("legacy");
+        assertEq(token.balanceOf(address(proxy)), 0);
     }
 
     function _register(

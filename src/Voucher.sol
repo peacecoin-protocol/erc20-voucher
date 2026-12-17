@@ -52,6 +52,7 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
     mapping(string issuanceId => mapping(address claimant => uint256 blockNumber))
         public claimCommitmentBlocks;
     bool public reserveAccountingInitialized;
+    mapping(string issuanceId => bool legacy) public legacyIssuance;
 
     event RegisterIssuance(
         string issuanceId,
@@ -70,6 +71,7 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
     event Claim(string issuanceId, string code);
     event CommitClaim(string issuanceId, address claimant, bytes32 commitment);
     event WithdrawReserve(string issuanceId, address owner, uint256 amount);
+    event WithdrawUnreservedToken(address erc20Address, address recipient, uint256 amount);
 
     function initialize() public initializer {
         __Ownable_init(msg.sender);
@@ -78,10 +80,12 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
 
     function initializeV2(
         string[] calldata issuanceIds,
-        uint256[] calldata reserves
+        uint256[] calldata reserves,
+        address[] calldata issuanceOwners
     ) external reinitializer(2) onlyOwner {
         require(!reserveAccountingInitialized, "Reserve accounting initialized");
         require(issuanceIds.length == reserves.length, "Length mismatch");
+        require(issuanceIds.length == issuanceOwners.length, "Length mismatch");
 
         address[] memory tokenAddresses = new address[](issuanceIds.length);
         uint256 tokenCount;
@@ -89,6 +93,7 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
             Issuance memory issuance = issuances[issuanceIds[i]];
             require(bytes(issuance.issuanceId).length != 0, "Issuance not found!");
             require(receivedAmount[issuanceIds[i]] == 0, "Issuance already migrated");
+            require(issuanceOwners[i] != address(0), "Invalid issuance owner");
             uint256 unclaimedAmount = claimedAmount[issuanceIds[i]] >=
                 issuance.totalIssuedAmount
                 ? 0
@@ -101,6 +106,8 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
             receivedAmount[issuanceIds[i]] = issuance.totalIssuedAmount;
             remainingReserve[issuanceIds[i]] = reserves[i];
             reservedByToken[issuance.erc20Address] += reserves[i];
+            issuances[issuanceIds[i]].owner = issuanceOwners[i];
+            legacyIssuance[issuanceIds[i]] = true;
 
             bool tokenSeen;
             for (uint256 j; j < tokenCount; j++) {
@@ -244,13 +251,14 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
             claimCountPerUser[issuanceId][msg.sender] < issuance.claimFrequency,
             "Claim reached limitation!"
         );
-        require(
-            proof.verify(
-                issuance.merkleRoot,
-                _codeLeaf(code)
-            ),
-            "Invalid claim proof!"
-        );
+        bytes32 leaf;
+        if (legacyIssuance[issuanceId]) {
+            require(bytes(code).length != 64, "Invalid legacy code length");
+            leaf = keccak256(abi.encodePacked(code));
+        } else {
+            leaf = _codeLeaf(code);
+        }
+        require(proof.verify(issuance.merkleRoot, leaf), "Invalid claim proof!");
         require(
             claimCommitments[issuanceId][msg.sender] ==
                 getClaimCommitment(issuanceId, code, msg.sender, salt),
@@ -294,6 +302,20 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         reservedByToken[issuance.erc20Address] -= amount;
         IERC20(issuance.erc20Address).safeTransfer(msg.sender, amount);
         emit WithdrawReserve(issuanceId, msg.sender, amount);
+    }
+
+    function withdrawUnreservedToken(
+        address erc20Address,
+        address recipient
+    ) external onlyOwner {
+        require(reserveAccountingInitialized, "Reserve accounting not initialized");
+        require(recipient != address(0), "Invalid recipient");
+        IERC20 token = IERC20(erc20Address);
+        uint256 balance = token.balanceOf(address(this));
+        require(balance > reservedByToken[erc20Address], "No unreserved balance");
+        uint256 amount = balance - reservedByToken[erc20Address];
+        token.safeTransfer(recipient, amount);
+        emit WithdrawUnreservedToken(erc20Address, recipient, amount);
     }
 
     function getClaimCommitment(

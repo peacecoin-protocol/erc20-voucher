@@ -33,8 +33,13 @@ After an issuance ends, its owner can recover unclaimed funds with
 `withdrawRemainingReserve`.
 
 When upgrading a proxy that predates reserve accounting, call `initializeV2`
-through `upgradeToAndCall`. The supplied reserves must be reconciled with the
-proxy's actual token balances. New deployments must call only `initialize`.
+through `upgradeToAndCall`. Supply every migrated issuance's reserve and owner;
+owners must be verified against its `RegisterIssuance` event. Legacy issuances
+continue to use their original leaf format, while rejecting 64-byte codes that
+could be interpreted as Merkle internal nodes. The supplied reserves must be
+reconciled with the proxy's actual token balances. New deployments must call
+only `initialize`. After migration, the contract owner can recover only token
+balances that are not assigned to any issuance with `withdrawUnreservedToken`.
 
 ### Build
 
