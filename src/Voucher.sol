@@ -2,6 +2,7 @@
 pragma solidity ^0.8.13;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IERC2612} from "@openzeppelin/contracts/interfaces/IERC2612.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
@@ -12,6 +13,7 @@ import {console} from "forge-std/console.sol";
 
 contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
     using MerkleProof for bytes32[];
+    using SafeERC20 for IERC20;
 
     struct Issuance {
         string issuanceId;
@@ -40,6 +42,10 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
 
     mapping(address erc20Address => string[] issuanceIds)
         public issuanceIdsByErc20Address;
+
+    // Kept outside Issuance to preserve the existing getter ABI and struct layout.
+    mapping(string issuanceId => uint256 amount) public receivedAmount;
+    mapping(string issuanceId => uint256 amount) public remainingReserve;
 
     event RegisterIssuance(
         string issuanceId,
@@ -115,11 +121,24 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
                 _totalIssuedAmount,
             "Insufficient allowance"
         );
-        IERC20(_erc20Address).transferFrom(
-            msg.sender,
-            address(this),
-            _totalIssuedAmount
+        IERC20 token = IERC20(_erc20Address);
+        uint256 balanceBefore = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), _totalIssuedAmount);
+        uint256 balanceAfter = token.balanceOf(address(this));
+        require(balanceAfter >= balanceBefore, "Invalid token balance change");
+
+        uint256 actualReceivedAmount = balanceAfter - balanceBefore;
+        require(
+            actualReceivedAmount == _totalIssuedAmount,
+            "Unexpected received amount"
         );
+        require(
+            _claimAmountPerCode <= actualReceivedAmount,
+            "Claim amount exceeds reserve"
+        );
+
+        receivedAmount[issuanceId] = actualReceivedAmount;
+        remainingReserve[issuanceId] = actualReceivedAmount;
 
         emit RegisterIssuance(
             issuanceId,
@@ -154,10 +173,6 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
             "Claim reached limitation!"
         );
         require(
-            claimedAmount[issuanceId] <= issuance.totalIssuedAmount,
-            "No more claimable amount!"
-        );
-        require(
             proof.verify(
                 issuance.merkleRoot,
                 keccak256(abi.encodePacked(code))
@@ -166,17 +181,17 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         );
         require(!isCodeUsed[issuanceId][code], "Code already used!");
         require(
-            IERC20(issuance.erc20Address).balanceOf(address(this)) >=
-                issuance.claimAmountPerCode,
-            "Insufficient balance"
+            issuance.claimAmountPerCode <= remainingReserve[issuanceId],
+            "Claim amount exceeds reserve"
         );
 
         claimCountPerUser[issuanceId][msg.sender]++;
         claimedAmount[issuanceId] += issuance.claimAmountPerCode;
+        remainingReserve[issuanceId] -= issuance.claimAmountPerCode;
 
         isCodeUsed[issuanceId][code] = true;
 
-        IERC20(issuance.erc20Address).transfer(
+        IERC20(issuance.erc20Address).safeTransfer(
             msg.sender,
             issuance.claimAmountPerCode
         );
