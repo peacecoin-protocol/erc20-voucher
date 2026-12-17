@@ -46,6 +46,12 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
     // Kept outside Issuance to preserve the existing getter ABI and struct layout.
     mapping(string issuanceId => uint256 amount) public receivedAmount;
     mapping(string issuanceId => uint256 amount) public remainingReserve;
+    mapping(address erc20Address => uint256 amount) public reservedByToken;
+    mapping(string issuanceId => mapping(address claimant => bytes32 commitment))
+        public claimCommitments;
+    mapping(string issuanceId => mapping(address claimant => uint256 blockNumber))
+        public claimCommitmentBlocks;
+    bool public reserveAccountingInitialized;
 
     event RegisterIssuance(
         string issuanceId,
@@ -62,9 +68,58 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
     );
 
     event Claim(string issuanceId, string code);
+    event CommitClaim(string issuanceId, address claimant, bytes32 commitment);
+    event WithdrawReserve(string issuanceId, address owner, uint256 amount);
 
     function initialize() public initializer {
         __Ownable_init(msg.sender);
+        reserveAccountingInitialized = true;
+    }
+
+    function initializeV2(
+        string[] calldata issuanceIds,
+        uint256[] calldata reserves
+    ) external reinitializer(2) onlyOwner {
+        require(!reserveAccountingInitialized, "Reserve accounting initialized");
+        require(issuanceIds.length == reserves.length, "Length mismatch");
+
+        address[] memory tokenAddresses = new address[](issuanceIds.length);
+        uint256 tokenCount;
+        for (uint256 i; i < issuanceIds.length; i++) {
+            Issuance memory issuance = issuances[issuanceIds[i]];
+            require(bytes(issuance.issuanceId).length != 0, "Issuance not found!");
+            require(receivedAmount[issuanceIds[i]] == 0, "Issuance already migrated");
+            uint256 unclaimedAmount = claimedAmount[issuanceIds[i]] >=
+                issuance.totalIssuedAmount
+                ? 0
+                : issuance.totalIssuedAmount - claimedAmount[issuanceIds[i]];
+            require(
+                reserves[i] <= unclaimedAmount,
+                "Reserve exceeds unclaimed amount"
+            );
+
+            receivedAmount[issuanceIds[i]] = issuance.totalIssuedAmount;
+            remainingReserve[issuanceIds[i]] = reserves[i];
+            reservedByToken[issuance.erc20Address] += reserves[i];
+
+            bool tokenSeen;
+            for (uint256 j; j < tokenCount; j++) {
+                if (tokenAddresses[j] == issuance.erc20Address) {
+                    tokenSeen = true;
+                    break;
+                }
+            }
+            if (!tokenSeen) tokenAddresses[tokenCount++] = issuance.erc20Address;
+        }
+
+        for (uint256 i; i < tokenCount; i++) {
+            require(
+                reservedByToken[tokenAddresses[i]] <=
+                    IERC20(tokenAddresses[i]).balanceOf(address(this)),
+                "Reserves exceed token balance"
+            );
+        }
+        reserveAccountingInitialized = true;
     }
 
     function registerIssuance(
@@ -83,6 +138,7 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         bytes32 r,
         bytes32 s
     ) external {
+        require(reserveAccountingInitialized, "Reserve accounting not initialized");
         require(
             _endTime > _startTime,
             "End time should be after than start time!"
@@ -96,6 +152,7 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         issuanceIdsByErc20Address[_erc20Address].push(issuanceId);
 
         issuance.issuanceId = issuanceId;
+        issuance.owner = msg.sender;
         issuance.erc20Address = _erc20Address;
         issuance.name = _name;
         issuance.totalCodeCount = _totalCodeCount;
@@ -106,15 +163,17 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         issuance.endTime = _endTime;
         issuance.merkleRoot = _merkleRoot;
 
-        IERC2612(_erc20Address).permit(
-            msg.sender,
-            address(this),
-            _totalIssuedAmount,
-            deadline,
-            v,
-            r,
-            s
-        );
+        try
+            IERC2612(_erc20Address).permit(
+                msg.sender,
+                address(this),
+                _totalIssuedAmount,
+                deadline,
+                v,
+                r,
+                s
+            )
+        {} catch {}
 
         require(
             IERC20(_erc20Address).allowance(msg.sender, address(this)) >=
@@ -139,6 +198,7 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
 
         receivedAmount[issuanceId] = actualReceivedAmount;
         remainingReserve[issuanceId] = actualReceivedAmount;
+        reservedByToken[_erc20Address] += actualReceivedAmount;
 
         emit RegisterIssuance(
             issuanceId,
@@ -155,11 +215,23 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         );
     }
 
+    function commitClaim(
+        string calldata issuanceId,
+        bytes32 commitment
+    ) external {
+        require(bytes(issuances[issuanceId].issuanceId).length != 0, "Issuance not found!");
+        claimCommitments[issuanceId][msg.sender] = commitment;
+        claimCommitmentBlocks[issuanceId][msg.sender] = block.number;
+        emit CommitClaim(issuanceId, msg.sender, commitment);
+    }
+
     function claim(
         string memory issuanceId,
         string memory code,
-        bytes32[] calldata proof
+        bytes32[] calldata proof,
+        bytes32 salt
     ) external {
+        require(reserveAccountingInitialized, "Reserve accounting not initialized");
         Issuance memory issuance = issuances[issuanceId];
         require(bytes(issuance.issuanceId).length != 0, "Issuance not found!");
 
@@ -175,9 +247,18 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         require(
             proof.verify(
                 issuance.merkleRoot,
-                keccak256(abi.encodePacked(code))
+                _codeLeaf(code)
             ),
             "Invalid claim proof!"
+        );
+        require(
+            claimCommitments[issuanceId][msg.sender] ==
+                getClaimCommitment(issuanceId, code, msg.sender, salt),
+            "Invalid claim commitment"
+        );
+        require(
+            claimCommitmentBlocks[issuanceId][msg.sender] < block.number,
+            "Claim commitment too recent"
         );
         require(!isCodeUsed[issuanceId][code], "Code already used!");
         require(
@@ -188,8 +269,11 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         claimCountPerUser[issuanceId][msg.sender]++;
         claimedAmount[issuanceId] += issuance.claimAmountPerCode;
         remainingReserve[issuanceId] -= issuance.claimAmountPerCode;
+        reservedByToken[issuance.erc20Address] -= issuance.claimAmountPerCode;
 
         isCodeUsed[issuanceId][code] = true;
+        delete claimCommitments[issuanceId][msg.sender];
+        delete claimCommitmentBlocks[issuanceId][msg.sender];
 
         IERC20(issuance.erc20Address).safeTransfer(
             msg.sender,
@@ -197,6 +281,36 @@ contract Voucher is UUPSUpgradeable, Initializable, OwnableUpgradeable {
         );
 
         emit Claim(issuanceId, code);
+    }
+
+    function withdrawRemainingReserve(string calldata issuanceId) external {
+        Issuance memory issuance = issuances[issuanceId];
+        require(issuance.owner == msg.sender, "Only issuance owner");
+        require(block.timestamp >= issuance.endTime, "Issuance not ended");
+
+        uint256 amount = remainingReserve[issuanceId];
+        require(amount != 0, "No remaining reserve");
+        remainingReserve[issuanceId] = 0;
+        reservedByToken[issuance.erc20Address] -= amount;
+        IERC20(issuance.erc20Address).safeTransfer(msg.sender, amount);
+        emit WithdrawReserve(issuanceId, msg.sender, amount);
+    }
+
+    function getClaimCommitment(
+        string memory issuanceId,
+        string memory code,
+        address claimant,
+        bytes32 salt
+    ) public pure returns (bytes32) {
+        return keccak256(abi.encode(issuanceId, code, claimant, salt));
+    }
+
+    function getCodeLeaf(string memory code) public pure returns (bytes32) {
+        return _codeLeaf(code);
+    }
+
+    function _codeLeaf(string memory code) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(code))));
     }
 
     function getIssuanceIdsByErc20Address(
